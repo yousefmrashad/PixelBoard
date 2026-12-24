@@ -3,6 +3,10 @@ package com.akshaykadam.pixelboard.extension.keyboard;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 public class GboardExpressiveLookRuntimeTest {
 
     @Test
@@ -58,26 +62,49 @@ public class GboardExpressiveLookRuntimeTest {
     }
 
     @Test
-    public void toolbarTopSpacingOnlyAppliesToTheSunburstToolbarRow() {
-        int spacing = GboardExpressiveLookRuntime.TOOLBAR_TOP_SPACING_DP;
-        Assert.assertEquals(spacing, GboardExpressiveLookRuntime.toolbarTopSpacingDp(true, true));
-        // Non-English candidate strips reuse the header without sunburst buttons and must keep the same top spacing.
-        Assert.assertEquals(spacing, GboardExpressiveLookRuntime.toolbarTopSpacingDp(true, false, true));
-        // Emoji / GIF headers reuse the same holder with neither sunburst keys nor candidates.
-        Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarTopSpacingDp(true, false));
-        Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarTopSpacingDp(true, false, false));
-        // Emoji row shown above the toolbar.
-        Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarTopSpacingDp(false, true));
-        Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarTopSpacingDp(false, false, true));
-    }
-
-    @Test
     public void toolbarSideSpacingAndIconScaleApplyToSunburstToolbar() {
         Assert.assertEquals(
                 GboardExpressiveLookRuntime.TOOLBAR_SIDE_SPACING_DP,
                 GboardExpressiveLookRuntime.toolbarSideSpacingDp(true));
         Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarSideSpacingDp(false));
         Assert.assertTrue(GboardExpressiveLookRuntime.TOOLBAR_ACCESS_POINT_ICON_SCALE > 1.0f);
+    }
+
+    @Test
+    public void keyboardEntrancePlaysOnlyForTheFirstViewInAWindow() {
+        // Genuine window show: bounce on and system animations on.
+        Assert.assertTrue(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, true, true));
+        // Panel switch (?123 / ABC) inside an already-showing window must not
+        // replay the slide, even with key bounce enabled (issue #293).
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                true, true, true));
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, false, true));
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, true, false));
+    }
+
+    @Test
+    public void headerSpacingIsAppliedWithoutATranslationAnimation() throws Exception {
+        // The 8dp top spacing was removed entirely: re-applying it after
+        // every panel bind (Gboard resets header height/padding) caused a
+        // toolbar slide, a crossfade-interrupting animator cancel, and a
+        // one-frame IME height dip (host input bar bounce, issue #293,
+        // all confirmed on device). Headers now keep stock height; only
+        // side padding is adjusted, instantly in pre-draw.
+        String source = new String(Files.readAllBytes(Path.of(
+                "src/main/java/com/akshaykadam/pixelboard/extension/keyboard/"
+                        + "GboardExpressiveLookRuntime.java")), StandardCharsets.UTF_8);
+
+        Assert.assertFalse(source.contains("headerView.animate()"));
+        Assert.assertFalse(source.contains("animateTopShift"));
+        Assert.assertFalse(source.contains("TOOLBAR_TOP_SPACING_DP"));
+        Assert.assertFalse(source.contains("toolbarTopSpacingDp"));
+        Assert.assertFalse(source.contains("effectiveTopSpacingPx"));
+        // When padding changes in pre-draw (panel bind), skip that draw so
+        // the stock-padding layout is never rendered for a frame.
+        Assert.assertTrue(source.contains("return !layoutChanged;"));
     }
 
     @Test
