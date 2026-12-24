@@ -155,8 +155,14 @@ public final class GboardExpressiveLookRuntime {
                     styleSunburst(mic);
                 }
                 hideTopDivider(emojiRow.get());
-                spaceToolbar(holder, menu, mic);
+                boolean layoutChanged = spaceToolbar(holder, menu, mic);
                 scaleToolbarIcons(holder, menu, mic);
+                // If header spacing changed this frame (a panel bind resets
+                // height/padding to stock), skip the draw: the current
+                // layout still has stock height with new padding, which
+                // renders one squeezed frame with a lowered top edge
+                // (issue #293). Returning false redraws after layout settles.
+                return !layoutChanged;
             } catch (Throwable throwable) {
                 Log.w(TAG, "[expressive] pre-draw failed", throwable);
             }
@@ -218,13 +224,17 @@ public final class GboardExpressiveLookRuntime {
             Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
     private static final Map<View, ObjectAnimator> activePopupAlphaAnimators =
             Collections.synchronizedMap(new WeakHashMap<View, ObjectAnimator>());
-    private static final Map<View, Boolean> toolbarMarginInitialized =
-            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
     private static final Map<View, int[]> originalToolbarMargins =
             Collections.synchronizedMap(new WeakHashMap<View, int[]>());
     private static final Map<View, int[]> originalHeaderPaddings =
             Collections.synchronizedMap(new WeakHashMap<View, int[]>());
     private static final Map<View, Integer> originalHeaderHeights =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    /** Roots (IME windows) whose first keyboard view already played the entrance. */
+    private static final Map<View, Boolean> rootsWithPlayedEntrance =
+            Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
+    /** Largest top spacing ever applied per header view; see {@link #effectiveTopSpacingPx}. */
+    private static final Map<View, Integer> appliedHeaderTopSpacings =
             Collections.synchronizedMap(new WeakHashMap<View, Integer>());
     private static volatile int lastResolvedKeyboardBg;
     private static volatile int[] lastKeyboardSunburstColors;
@@ -443,8 +453,16 @@ public final class GboardExpressiveLookRuntime {
                 activeKeyboardViews.remove(v);
             }
         });
-        if (!GboardExpressiveLookSettings.isKeyBounceEnabled(view.getContext())
-                || !M3ExpressiveMotion.shouldAnimate(view.getContext())) {
+        // Only the first keyboard view shown in a window gets the entrance
+        // slide. Switching panels (?123 / ABC) swaps in a view that was
+        // deregistered when it last detached, so replaying the slide there
+        // made the whole keyboard jump on every switch (issue #293).
+        View root = view.getRootView();
+        boolean rootAlreadyPlayed = Boolean.TRUE.equals(rootsWithPlayedEntrance.get(root));
+        rootsWithPlayedEntrance.put(root, Boolean.TRUE);
+        if (!shouldAnimateKeyboardEntrance(rootAlreadyPlayed,
+                GboardExpressiveLookSettings.isKeyBounceEnabled(view.getContext()),
+                M3ExpressiveMotion.shouldAnimate(view.getContext()))) {
             return;
         }
         // Gboard positions the keyboard itself with view transforms (one-handed
@@ -483,6 +501,17 @@ public final class GboardExpressiveLookRuntime {
             }
         });
         slide.start();
+    }
+
+    /**
+     * The entrance slide is a window-show effect, not a panel-switch effect:
+     * once any keyboard view has entered in this root, later views (letters
+     * {@literal <->} symbols swaps) must stay put (issue #293).
+     */
+    static boolean shouldAnimateKeyboardEntrance(
+            boolean rootAlreadyPlayedEntrance, boolean keyBounceEnabled,
+            boolean systemAnimationsEnabled) {
+        return !rootAlreadyPlayedEntrance && keyBounceEnabled && systemAnimationsEnabled;
     }
 
     /**
@@ -599,10 +628,12 @@ public final class GboardExpressiveLookRuntime {
      * (issue #234), while maintaining consistent height across non-English
      * toolbar <-> candidate transitions (issue #240).
      */
-    private static void spaceToolbar(View toolbarHolder, View menuKey, View micKey) {
+    /** @return true if any header padding/height changed (caller should skip this draw). */
+    private static boolean spaceToolbar(View toolbarHolder, View menuKey, View micKey) {
         if (toolbarHolder == null || !toolbarHolder.isAttachedToWindow()) {
-            return;
+            return false;
         }
+        boolean layoutChanged = false;
         if (toolbarHolder.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams params =
                     (ViewGroup.MarginLayoutParams) toolbarHolder.getLayoutParams();
@@ -618,10 +649,11 @@ public final class GboardExpressiveLookRuntime {
                 params.topMargin = baseMargins[1];
                 params.rightMargin = baseMargins[2];
                 toolbarHolder.setLayoutParams(params);
+                layoutChanged = true;
             }
         }
         if (!(toolbarHolder instanceof ViewGroup) || !(toolbarHolder.getParent() instanceof ViewGroup)) {
-            return;
+            return layoutChanged;
         }
         // The emoji / GIF / sticker headers live in the same holder; spacing them
         // exposes a lighter strip of the keyboard background above the header.
@@ -632,23 +664,21 @@ public final class GboardExpressiveLookRuntime {
         int topSpacing = dp(toolbarHolder, toolbarTopSpacingDp(
                 isFirstVisibleChild(toolbarHolder), hostsSunburstToolbar, hostsCandidates));
 
-        boolean initialized = Boolean.TRUE.equals(toolbarMarginInitialized.get(toolbarHolder));
-        if (!initialized) {
-            toolbarMarginInitialized.put(toolbarHolder, Boolean.TRUE);
-        }
-
         ViewGroup holderGroup = (ViewGroup) toolbarHolder;
         for (int i = 0; i < holderGroup.getChildCount(); i++) {
             View child = holderGroup.getChildAt(i);
             if (child.getVisibility() != View.VISIBLE) {
                 continue;
             }
-            applyInnerHeaderSpacing(child, sideSpacing, topSpacing, initialized);
+            layoutChanged |= applyInnerHeaderSpacing(child, sideSpacing, topSpacing);
         }
+        return layoutChanged;
     }
 
-    private static void applyInnerHeaderSpacing(
-            View headerView, int sideSpacing, int topSpacing, boolean animateTopShift) {
+    /** @return true if this header's padding or height changed. */
+    private static boolean applyInnerHeaderSpacing(
+            View headerView, int sideSpacing, int topSpacing) {
+        boolean layoutChanged = false;
         int[] basePadding = originalHeaderPaddings.get(headerView);
         if (basePadding == null) {
             basePadding = new int[] {
@@ -659,6 +689,16 @@ public final class GboardExpressiveLookRuntime {
             };
             originalHeaderPaddings.put(headerView, basePadding);
         }
+        // Panel switches crossfade headers, so the holder-level flags behind
+        // topSpacing can flip to 0 for a frame (neither sunburst keys nor
+        // candidates momentarily shown). Shrinking this header's height by
+        // the spacing then resizes the whole IME window and the host app
+        // content jumps with it (issue #293). Keep the largest spacing ever
+        // applied to this header instead of letting it shrink back.
+        Integer appliedSpacing = appliedHeaderTopSpacings.get(headerView);
+        topSpacing = effectiveTopSpacingPx(topSpacing,
+                appliedSpacing == null ? 0 : appliedSpacing.intValue());
+        appliedHeaderTopSpacings.put(headerView, Integer.valueOf(topSpacing));
         int wantedLeft = basePadding[0] + sideSpacing;
         int wantedTop = basePadding[1] + topSpacing;
         int wantedRight = basePadding[2] + sideSpacing;
@@ -669,6 +709,7 @@ public final class GboardExpressiveLookRuntime {
                 || headerView.getPaddingRight() != wantedRight
                 || headerView.getPaddingBottom() != wantedBottom) {
             headerView.setPadding(wantedLeft, wantedTop, wantedRight, wantedBottom);
+            layoutChanged = true;
         }
 
         ViewGroup.LayoutParams childParams = headerView.getLayoutParams();
@@ -681,23 +722,24 @@ public final class GboardExpressiveLookRuntime {
             if (baseHeight.intValue() > 0) {
                 int wantedHeight = baseHeight.intValue() + topSpacing;
                 if (childParams.height != wantedHeight) {
-                    int previousHeight = childParams.height;
+                    // Apply instantly, in pre-draw before the frame is drawn.
+                    // Gboard resets the incoming header to stock height on
+                    // every panel bind, so animating this change made the
+                    // toolbar visibly slide on each switch, and cancelling
+                    // the shared view animator could interrupt Gboard's own
+                    // header crossfade (flash) (issue #293).
                     childParams.height = wantedHeight;
                     headerView.setLayoutParams(childParams);
-                    if (animateTopShift && previousHeight > 0
-                            && M3ExpressiveMotion.shouldAnimate(headerView.getContext())) {
-                        int delta = wantedHeight - previousHeight;
-                        headerView.animate().cancel();
-                        headerView.setTranslationY(headerView.getTranslationY() - delta);
-                        headerView.animate()
-                                .translationY(0f)
-                                .setDuration(M3ExpressiveMotion.DURATION_SMOOTH_SPATIAL_MS)
-                                .setInterpolator(M3ExpressiveMotion.spatialSmooth())
-                                .start();
-                    }
+                    layoutChanged = true;
                 }
             }
         }
+        return layoutChanged;
+    }
+
+    /** A header's applied top spacing never shrinks (issue #293); see applyInnerHeaderSpacing. */
+    static int effectiveTopSpacingPx(int computedSpacingPx, int previouslyAppliedSpacingPx) {
+        return Math.max(computedSpacingPx, previouslyAppliedSpacingPx);
     }
 
     static int toolbarTopSpacingDp(boolean firstVisibleRow, boolean hostsSunburstToolbar) {

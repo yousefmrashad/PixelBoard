@@ -3,6 +3,10 @@ package com.akshaykadam.pixelboard.extension.keyboard;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 public class GboardExpressiveLookRuntimeTest {
 
     @Test
@@ -78,6 +82,50 @@ public class GboardExpressiveLookRuntimeTest {
                 GboardExpressiveLookRuntime.toolbarSideSpacingDp(true));
         Assert.assertEquals(0, GboardExpressiveLookRuntime.toolbarSideSpacingDp(false));
         Assert.assertTrue(GboardExpressiveLookRuntime.TOOLBAR_ACCESS_POINT_ICON_SCALE > 1.0f);
+    }
+
+    @Test
+    public void keyboardEntrancePlaysOnlyForTheFirstViewInAWindow() {
+        // Genuine window show: bounce on and system animations on.
+        Assert.assertTrue(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, true, true));
+        // Panel switch (?123 / ABC) inside an already-showing window must not
+        // replay the slide, even with key bounce enabled (issue #293).
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                true, true, true));
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, false, true));
+        Assert.assertFalse(GboardExpressiveLookRuntime.shouldAnimateKeyboardEntrance(
+                false, true, false));
+    }
+
+    @Test
+    public void headerTopSpacingNeverShrinksOnceApplied() {
+        // Crossfade gaps during a panel switch momentarily compute 0 spacing;
+        // the header must keep its height instead of resizing the IME (issue #293).
+        Assert.assertEquals(24, GboardExpressiveLookRuntime.effectiveTopSpacingPx(0, 24));
+        Assert.assertEquals(24, GboardExpressiveLookRuntime.effectiveTopSpacingPx(24, 24));
+        Assert.assertEquals(24, GboardExpressiveLookRuntime.effectiveTopSpacingPx(24, 0));
+        Assert.assertEquals(0, GboardExpressiveLookRuntime.effectiveTopSpacingPx(0, 0));
+    }
+
+    @Test
+    public void headerSpacingIsAppliedWithoutATranslationAnimation() throws Exception {
+        // Gboard resets the incoming header's height on every panel bind, so
+        // re-applying the top spacing must happen instantly in pre-draw.
+        // Animating it slid the toolbar on every switch and cancelling the
+        // shared animator interrupted Gboard's crossfade (bounce + flash,
+        // issue #293, confirmed on device).
+        String source = new String(Files.readAllBytes(Path.of(
+                "src/main/java/com/akshaykadam/pixelboard/extension/keyboard/"
+                        + "GboardExpressiveLookRuntime.java")), StandardCharsets.UTF_8);
+
+        Assert.assertFalse(source.contains("headerView.animate()"));
+        Assert.assertFalse(source.contains("animateTopShift"));
+        Assert.assertTrue(source.contains("effectiveTopSpacingPx"));
+        // When spacing changes in pre-draw (panel bind), skip that draw so
+        // the stock-height layout is never rendered for a frame.
+        Assert.assertTrue(source.contains("return !layoutChanged;"));
     }
 
     @Test
